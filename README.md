@@ -41,13 +41,9 @@ nbytes_read = get_object!(buffer, "path/to/example.csv", config)
 @assert String(buffer[1:nbytes_read]) == input
 ```
 
-`get_url_stream` reads an `http://` or `https://` URL that is not in an object store, such as a public dataset, as a stream.
-It uses the same TLS stack as the object store clients, which offers the post-quantum key exchange X25519MLKEM768 first.
+`get_url_stream` streams an `http(s)://` URL that is not in an object store:
 ```julia
-using RustyObjectStore: get_url_stream
-
-stream = get_url_stream("https://example.com/data.csv.gz"; decompress="gzip")
-csv = read(stream, String)
+csv = read(get_url_stream("https://example.com/data.csv.gz"; decompress="gzip"), String)
 ```
 
 One-time global configuration can be set using a StaticConfig object passed to init\_object\_store():

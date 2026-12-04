@@ -1399,43 +1399,16 @@ end
 """
     get_url_stream(url; decompress, opts) -> ReadStream
 
-Send a GET request for an `http://` or `https://` URL that is not in an object store, for
-example a public dataset, and return a stream of the response body.
+Send a GET request for an `http://` or `https://` URL outside an object store, for example a
+public dataset, and return a stream of the response body. TLS uses the same stack as the
+object store clients, which offers the post-quantum key exchange X25519MLKEM768 first.
 
-TLS connections use the same stack as the object store clients (rustls with aws-lc-rs),
-which offers the hybrid post-quantum key exchange X25519MLKEM768 first.
-
-Connection errors, timeouts and server errors (5xx) are retried per the retry settings in
-`opts`. If the connection fails partway through the body and the server supports byte
-ranges, the rest is requested and the stream continues. Redirects are followed, except from
-https to http. Error messages show the URL without its query string, credentials or
-fragment.
-
-# Arguments
-- `url::String`: The URL to fetch. Only `http` and `https` are supported.
-
-# Keyword
-- `decompress::String`: (Optional) Compression algorithm to decode the body with (supports
-  gzip, deflate, zlib or zstd). A `Content-Encoding` of the response (gzip, deflate or
-  zstd) is always decoded.
-- `opts::ClientOptions`: (Optional) Retry settings: `max_retries`, `retry_timeout_secs`,
-  `initial_backoff_ms`, `max_backoff_ms` and `backoff_exp_base`.
-
-# Returns
-- `stream::ReadStream`: The response body. It must be closed if it is not read to the end.
-
-# Throws
-- `ArgumentError`: If `opts` sets `request_timeout_secs` or `connect_timeout_secs`, which
-  this function does not support.
-- `GetException`: If the request fails, including for responses with status 400 and up
-  (see `status_code`) and for URLs that are not http or https (see `is_parse_url`).
+Connection errors, timeouts and server errors (5xx) are retried per the retry settings of
+`opts` until the response starts. Redirects from https to http are refused. A gzip
+`Content-Encoding` is decoded, and `decompress` (as for `get_object_stream`) is applied
+after that. Throws a `GetException` if the request fails; its message omits the URL.
 """
 function get_url_stream(url::String; decompress::String="", opts::ClientOptions=ClientOptions())
-    if !isnothing(opts.request_timeout_secs) || !isnothing(opts.connect_timeout_secs)
-        throw(ArgumentError(
-            "get_url_stream does not support `request_timeout_secs` or `connect_timeout_secs`"
-        ))
-    end
     # Passed as the `RawConfig` struct, which holds a single C string.
     config_string = JSON3.write(opts.params)
     response = ReadStreamResponseFFI()
