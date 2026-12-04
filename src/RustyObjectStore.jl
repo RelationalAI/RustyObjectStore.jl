@@ -3,7 +3,7 @@ module RustyObjectStore
 export init_object_store, get_object!, put_object, delete_object
 export StaticConfig, ClientOptions, Config, AzureConfig, AWSConfig, SnowflakeConfig
 export status_code, is_connection, is_timeout, is_early_eof, is_unknown, is_parse_url
-export get_object_stream, ReadStream, finish!
+export get_object_stream, get_url_stream, ReadStream, finish!
 export put_object_stream, WriteStream, cancel!, shutdown!
 export current_metrics, invalidate_config
 export max_entries_per_chunk, ListEntry, list_objects, list_objects_stream, next_chunk!
@@ -853,8 +853,8 @@ function rust_message_to_reason(msg::AbstractString)
         else
             return UnknownError()
         end
-    elseif contains(msg, "HTTP status server error")
-        m = match(r"HTTP status server error \((\d+) ", msg)
+    elseif contains(msg, "HTTP status server error") || contains(msg, "HTTP status client error")
+        m = match(r"HTTP status (?:server|client) error \((\d+) ", msg)
         if !isnothing(m)
             code = tryparse(Int, m.captures[1])
             if !isnothing(code)
@@ -872,7 +872,9 @@ function rust_message_to_reason(msg::AbstractString)
     elseif contains(msg, "timed out")
         return TimeoutError()
     elseif contains(msg, "Unable to convert URL") ||
-        contains(msg, "Unable to recognise URL")
+        contains(msg, "Unable to recognise URL") ||
+        contains(msg, "unsupported url scheme") ||
+        contains(msg, "failed to parse url")
         return ParseURLError()
     else
         return UnknownError()
@@ -1392,6 +1394,35 @@ function get_object_stream(path::String, conf::AbstractConfig; size_hint::Int=0,
             nothing
         )
     end
+end
+
+"""
+    get_url_stream(url; decompress, opts) -> ReadStream
+
+Stream the body of a GET of an `http(s)://` URL outside an object store, such as a public
+dataset. TLS is the object store clients', which offers the post-quantum key exchange
+X25519MLKEM768 first. Retries per the retry settings of `opts` until the response starts,
+refuses redirects from https to http, and decodes a gzip `Content-Encoding` before applying
+`decompress`. Throws a `GetException`, whose message omits the URL.
+"""
+function get_url_stream(url::String; decompress::String="", opts::ClientOptions=ClientOptions())
+    config_string = JSON3.write(opts.params)
+    response = ReadStreamResponseFFI()
+    ct = current_task()
+    event = Base.Event()
+    handle = pointer_from_objref(event)
+    preserve_task(ct)
+    GC.@preserve url decompress config_string response event try
+        config = Ref(Base.unsafe_convert(Cstring, config_string))
+        @ccall rust_lib.get_url_stream(url::Cstring, decompress::Cstring, config::Ref{Cstring},
+            response::Ref{ReadStreamResponseFFI}, handle::Ptr{Cvoid})::Cint
+        wait_or_cancel(event, response)
+    finally
+        unpreserve_task(ct)
+    end
+    @throw_on_error(response, "get_url_stream", GetException)
+
+    return ReadStream(response.stream, 0, 0, false, nothing)
 end
 
 function _unsafe_read(stream::ReadStream, dest::Ptr{UInt8}, bytes_to_read::Int)
