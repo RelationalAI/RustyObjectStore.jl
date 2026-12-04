@@ -1399,17 +1399,13 @@ end
 """
     get_url_stream(url; decompress, opts) -> ReadStream
 
-Send a GET request for an `http://` or `https://` URL outside an object store, for example a
-public dataset, and return a stream of the response body. TLS uses the same stack as the
-object store clients, which offers the post-quantum key exchange X25519MLKEM768 first.
-
-Connection errors, timeouts and server errors (5xx) are retried per the retry settings of
-`opts` until the response starts. Redirects from https to http are refused. A gzip
-`Content-Encoding` is decoded, and `decompress` (as for `get_object_stream`) is applied
-after that. Throws a `GetException` if the request fails; its message omits the URL.
+Stream the body of a GET of an `http(s)://` URL outside an object store, such as a public
+dataset. TLS is the object store clients', which offers the post-quantum key exchange
+X25519MLKEM768 first. Retries per the retry settings of `opts` until the response starts,
+refuses redirects from https to http, and decodes a gzip `Content-Encoding` before applying
+`decompress`. Throws a `GetException`, whose message omits the URL.
 """
 function get_url_stream(url::String; decompress::String="", opts::ClientOptions=ClientOptions())
-    # Passed as the `RawConfig` struct, which holds a single C string.
     config_string = JSON3.write(opts.params)
     response = ReadStreamResponseFFI()
     ct = current_task()
@@ -1418,20 +1414,12 @@ function get_url_stream(url::String; decompress::String="", opts::ClientOptions=
     preserve_task(ct)
     GC.@preserve url decompress config_string response event try
         config = Ref(Base.unsafe_convert(Cstring, config_string))
-        @ccall rust_lib.get_url_stream(
-            url::Cstring,
-            decompress::Cstring,
-            config::Ref{Cstring},
-            response::Ref{ReadStreamResponseFFI},
-            handle::Ptr{Cvoid}
-        )::Cint
-
+        @ccall rust_lib.get_url_stream(url::Cstring, decompress::Cstring, config::Ref{Cstring},
+            response::Ref{ReadStreamResponseFFI}, handle::Ptr{Cvoid})::Cint
         wait_or_cancel(event, response)
     finally
         unpreserve_task(ct)
     end
-
-    # No need to destroy_read_stream in case of errors here
     @throw_on_error(response, "get_url_stream", GetException)
 
     return ReadStream(response.stream, 0, 0, false, nothing)
