@@ -3,7 +3,7 @@ module RustyObjectStore
 export init_object_store, get_object!, put_object, delete_object
 export StaticConfig, ClientOptions, Config, AzureConfig, AWSConfig, SnowflakeConfig
 export status_code, is_connection, is_timeout, is_early_eof, is_unknown, is_parse_url
-export get_object_stream, ReadStream, finish!
+export get_object_stream, get_url_stream, ReadStream, finish!
 export put_object_stream, WriteStream, cancel!, shutdown!
 export current_metrics, invalidate_config
 export max_entries_per_chunk, ListEntry, list_objects, list_objects_stream, next_chunk!
@@ -853,8 +853,8 @@ function rust_message_to_reason(msg::AbstractString)
         else
             return UnknownError()
         end
-    elseif contains(msg, "HTTP status server error")
-        m = match(r"HTTP status server error \((\d+) ", msg)
+    elseif contains(msg, "HTTP status server error") || contains(msg, "HTTP status client error")
+        m = match(r"HTTP status (?:server|client) error \((\d+) ", msg)
         if !isnothing(m)
             code = tryparse(Int, m.captures[1])
             if !isnothing(code)
@@ -872,7 +872,9 @@ function rust_message_to_reason(msg::AbstractString)
     elseif contains(msg, "timed out")
         return TimeoutError()
     elseif contains(msg, "Unable to convert URL") ||
-        contains(msg, "Unable to recognise URL")
+        contains(msg, "Unable to recognise URL") ||
+        contains(msg, "unsupported url scheme") ||
+        contains(msg, "failed to parse url")
         return ParseURLError()
     else
         return UnknownError()
@@ -1392,6 +1394,74 @@ function get_object_stream(path::String, conf::AbstractConfig; size_hint::Int=0,
             nothing
         )
     end
+end
+
+"""
+    get_url_stream(url; decompress, opts) -> ReadStream
+
+Send a GET request for an `http://` or `https://` URL that is not in an object store, for
+example a public dataset, and return a stream of the response body.
+
+TLS connections use the same stack as the object store clients (rustls with aws-lc-rs),
+which offers the hybrid post-quantum key exchange X25519MLKEM768 first.
+
+Connection errors, timeouts and server errors (5xx) are retried per the retry settings in
+`opts`. If the connection fails partway through the body and the server supports byte
+ranges, the rest is requested and the stream continues. Redirects are followed, except from
+https to http. Error messages show the URL without its query string, credentials or
+fragment.
+
+# Arguments
+- `url::String`: The URL to fetch. Only `http` and `https` are supported.
+
+# Keyword
+- `decompress::String`: (Optional) Compression algorithm to decode the body with (supports
+  gzip, deflate, zlib or zstd). A `Content-Encoding` of the response (gzip, deflate or
+  zstd) is always decoded.
+- `opts::ClientOptions`: (Optional) Retry settings: `max_retries`, `retry_timeout_secs`,
+  `initial_backoff_ms`, `max_backoff_ms` and `backoff_exp_base`.
+
+# Returns
+- `stream::ReadStream`: The response body. It must be closed if it is not read to the end.
+
+# Throws
+- `ArgumentError`: If `opts` sets `request_timeout_secs` or `connect_timeout_secs`, which
+  this function does not support.
+- `GetException`: If the request fails, including for responses with status 400 and up
+  (see `status_code`) and for URLs that are not http or https (see `is_parse_url`).
+"""
+function get_url_stream(url::String; decompress::String="", opts::ClientOptions=ClientOptions())
+    if !isnothing(opts.request_timeout_secs) || !isnothing(opts.connect_timeout_secs)
+        throw(ArgumentError(
+            "get_url_stream does not support `request_timeout_secs` or `connect_timeout_secs`"
+        ))
+    end
+    # Passed as the `RawConfig` struct, which holds a single C string.
+    config_string = JSON3.write(opts.params)
+    response = ReadStreamResponseFFI()
+    ct = current_task()
+    event = Base.Event()
+    handle = pointer_from_objref(event)
+    preserve_task(ct)
+    GC.@preserve url decompress config_string response event try
+        config = Ref(Base.unsafe_convert(Cstring, config_string))
+        @ccall rust_lib.get_url_stream(
+            url::Cstring,
+            decompress::Cstring,
+            config::Ref{Cstring},
+            response::Ref{ReadStreamResponseFFI},
+            handle::Ptr{Cvoid}
+        )::Cint
+
+        wait_or_cancel(event, response)
+    finally
+        unpreserve_task(ct)
+    end
+
+    # No need to destroy_read_stream in case of errors here
+    @throw_on_error(response, "get_url_stream", GetException)
+
+    return ReadStream(response.stream, 0, 0, false, nothing)
 end
 
 function _unsafe_read(stream::ReadStream, dest::Ptr{UInt8}, bytes_to_read::Int)
