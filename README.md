@@ -41,6 +41,11 @@ nbytes_read = get_object!(buffer, "path/to/example.csv", config)
 @assert String(buffer[1:nbytes_read]) == input
 ```
 
+`get_url_stream` streams an `http(s)://` URL that is not in an object store:
+```julia
+csv = read(get_url_stream("https://example.com/data.csv.gz"; decompress="gzip"), String)
+```
+
 One-time global configuration can be set using a StaticConfig object passed to init\_object\_store():
 ```julia
 test_config = StaticConfig(
